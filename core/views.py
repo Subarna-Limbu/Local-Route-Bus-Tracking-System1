@@ -601,6 +601,8 @@ def homepage(request):
         # Filter out passed buses if not showing them
         if not show_passed:
             buses_info = [b for b in buses_info if b.get('status') != 'passed']
+        
+        buses_info = [b for b in buses_info if b.get('status') != 'no_location']
 
     context = {
         'stops': stops,
@@ -1231,36 +1233,252 @@ def send_pickup_request(request):
         bus_id = int(request.POST.get('bus_id'))
         stop = request.POST.get('stop')
         message = request.POST.get('message', '')
+        
+        if not stop or not stop.strip():
+            return JsonResponse({'status': 'error', 'error': 'Pickup location is required'})
+        
         bus = Bus.objects.get(id=bus_id)
-        pickup = PickupRequest.objects.create(user=request.user, bus=bus, stop=stop, message=message)
-        # Log the notification payload for auditing
-        try:
-            logger.info('PickupRequest created: id=%s user_id=%s bus_id=%s stop=%s', pickup.id, request.user.id, bus.id, extra={'stop': stop})
-        except Exception:
-            logger.exception('Failed to log pickup creation')
-        # Notify driver via channels group
-        try:
-            channel_layer = get_channel_layer()
-            if bus.driver and bus.driver.user:
+        pickup = PickupRequest.objects.create(user=request.user, bus=bus, stop=stop.strip(), message=message.strip())
+        
+        # ⭐ IMPROVED: Better logging
+        logger.info(
+            f'✅ PickupRequest created: id={pickup.id}, user={request.user.username}, '
+            f'bus={bus.number_plate}, stop={stop}'
+        )
+        
+        # ⭐ CRITICAL FIX: Send notification to driver
+        if bus.driver and bus.driver.user:
+            try:
+                channel_layer = get_channel_layer()
                 driver_group = f'driver_{bus.driver.user.id}'
+                
                 payload = {
                     'type': 'pickup_notification',
                     'pickup_id': pickup.id,
                     'user_id': request.user.id,
-                    'user_username': getattr(request.user, 'username', None),
+                    'user_username': request.user.username,  # ⭐ Ensure username is included
                     'bus_id': bus.id,
                     'stop': pickup.stop,
                     'message': pickup.message,
                 }
-                logger.info('Sending pickup_notification to %s payload=%s', driver_group, payload)
+                
+                logger.info(f'📤 Sending notification to group: {driver_group}')
+                logger.info(f'📦 Payload: {payload}')
+                
                 async_to_sync(channel_layer.group_send)(driver_group, payload)
-        except Exception:
-            pass
-        return JsonResponse({'status': 'success', 'pickup_id': pickup.id})
+                
+                logger.info(f'✅ Notification sent successfully to driver {bus.driver.user.username}')
+                
+            except Exception as e:
+                logger.error(f'❌ Failed to send notification: {e}')
+                logger.exception('Full traceback:')
+        else:
+            logger.warning(f'⚠️ No driver found for bus {bus.id}')
+        
+        return JsonResponse({
+            'status': 'success', 
+            'pickup_id': pickup.id,
+            'message': 'Pickup request sent to driver!'
+        })
+        
+    except Bus.DoesNotExist:
+        return JsonResponse({'status': 'error', 'error': 'Bus not found'})
     except Exception as e:
+        logger.exception(f'❌ Error in send_pickup_request: {e}')
         return JsonResponse({'status': 'error', 'error': str(e)})
+        
+    #     # Log the notification payload for auditing
+    #     try:
+    #         logger.info('PickupRequest created: id=%s user_id=%s bus_id=%s stop=%s', pickup.id, request.user.id, bus.id, extra={'stop': stop})
+    #     except Exception:
+    #         logger.exception('Failed to log pickup creation')
+    #     # Notify driver via channels group
+    #     try:
+    #         channel_layer = get_channel_layer()
+    #         if bus.driver and bus.driver.user:
+    #             driver_group = f'driver_{bus.driver.user.id}'
+    #             payload = {
+    #                 'type': 'pickup_notification',
+    #                 'pickup_id': pickup.id,
+    #                 'user_id': request.user.id,
+    #                 'user_username': getattr(request.user, 'username', None),
+    #                 'bus_id': bus.id,
+    #                 'stop': pickup.stop,
+    #                 'message': pickup.message,
+    #             }
+    #             logger.info('Sending pickup_notification to %s payload=%s', driver_group, payload)
+    #             async_to_sync(channel_layer.group_send)(driver_group, payload)
+    #     except Exception:
+    #         pass
+    #     return JsonResponse({'status': 'success', 'pickup_id': pickup.id})
+    # except Exception as e:
+    #     return JsonResponse({'status': 'error', 'error': str(e)})
+
+@login_required
+def driver_grouped_notifications(request):
+    """Get pickup requests grouped by stop with ranking"""
+    if not hasattr(request.user, 'driver_profile'):
+        return JsonResponse({'status': 'error', 'error': 'Not a driver'})
+    
+    driver = request.user.driver_profile
+    bus = driver.buses.first()
+    
+    if not bus:
+        return JsonResponse({'status': 'error', 'error': 'No bus assigned'})
+    
+    # Get all pending/unacknowledged requests for this bus
+    pickups = PickupRequest.objects.filter(
+        bus=bus,
+        acknowledged=False,
+        status=PickupRequest.STATUS_PENDING
+    ).select_related('user').order_by('created_at')
+    
+    # Group by stop
+    from collections import defaultdict
+    stop_groups = defaultdict(list)
+    
+    for pickup in pickups:
+        stop_groups[pickup.stop].append({
+            'pickup_id': pickup.id,
+            'user_id': pickup.user.id,
+            'username': pickup.user.username,
+            'message': pickup.message,
+            'created_at': pickup.created_at.strftime('%I:%M %p'),
+            'timestamp': pickup.created_at.timestamp(),
+        })
+    
+    # Calculate ranking based on route
+    ranked_stops = []
+    
+    if bus.route and bus.current_lat and bus.current_lng:
+        route = bus.route
+        stops_list = route.get_stops_list()
+        
+        if stops_list:
+            # Find current position
+            import math
+            def haversine(lat1, lon1, lat2, lon2):
+                R = 6371  # km
+                phi1 = math.radians(lat1)
+                phi2 = math.radians(lat2)
+                dphi = math.radians(lat2 - lat1)
+                dlambda = math.radians(lon2 - lon1)
+                a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2)**2
+                c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+                return R * c
+            
+            # Find nearest stop index
+            nearest_idx = min(
+                range(len(stops_list)),
+                key=lambda i: haversine(
+                    bus.current_lat, bus.current_lng,
+                    stops_list[i].latitude, stops_list[i].longitude
+                )
+            )
+            
+            # Rank each stop by proximity
+            for stop_name, requests in stop_groups.items():
+                # Find this stop in route
+                stop_obj = next((s for s in stops_list if s.name.lower() == stop_name.lower()), None)
+                
+                if stop_obj:
+                    stop_idx = stops_list.index(stop_obj)
+                    
+                    # Distance from bus to stop
+                    distance_km = haversine(
+                        bus.current_lat, bus.current_lng,
+                        stop_obj.latitude, stop_obj.longitude
+                    )
+                    
+                    # Check if already passed
+                    is_passed = stop_idx < nearest_idx
+                    
+                    # Rank: closer = higher rank
+                    rank = stop_idx - nearest_idx if not is_passed else 999
+                    
+                    ranked_stops.append({
+                        'stop_name': stop_name,
+                        'requests': requests,
+                        'count': len(requests),
+                        'rank': rank,
+                        'distance_km': round(distance_km, 1),
+                        'is_passed': is_passed,
+                        'stop_index': stop_idx,
+                    })
+                else:
+                    # Stop not in route
+                    ranked_stops.append({
+                        'stop_name': stop_name,
+                        'requests': requests,
+                        'count': len(requests),
+                        'rank': 1000,  # Low priority
+                        'distance_km': None,
+                        'is_passed': False,
+                        'stop_index': None,
+                    })
+    else:
+        # No GPS or route data, just group by stop
+        for stop_name, requests in stop_groups.items():
+            ranked_stops.append({
+                'stop_name': stop_name,
+                'requests': requests,
+                'count': len(requests),
+                'rank': 0,
+                'distance_km': None,
+                'is_passed': False,
+                'stop_index': None,
+            })
+    
+    # Sort by rank (ascending = closest first)
+    ranked_stops.sort(key=lambda x: x['rank'])
+    
+    # Calculate totals
+    total_stops = len(ranked_stops)
+    total_passengers = sum(stop['count'] for stop in ranked_stops)
+    
+    return JsonResponse({
+        'status': 'success',
+        'total_stops': total_stops,
+        'total_passengers': total_passengers,
+        'stops': ranked_stops,
+    })
 
 
+@login_required
+@require_POST
+def acknowledge_stop(request):
+    """Mark all requests for a stop as acknowledged"""
+    if not hasattr(request.user, 'driver_profile'):
+        return JsonResponse({'status': 'error', 'error': 'Not a driver'})
+    
+    try:
+        stop_name = request.POST.get('stop_name')
+        driver = request.user.driver_profile
+        bus = driver.buses.first()
+        
+        if not bus:
+            return JsonResponse({'status': 'error', 'error': 'No bus assigned'})
+        
+        # Mark all requests for this stop as acknowledged
+        from django.utils import timezone
+        updated = PickupRequest.objects.filter(
+            bus=bus,
+            stop__iexact=stop_name,
+            acknowledged=False
+        ).update(
+            acknowledged=True,
+            acknowledged_at=timezone.now()
+        )
+        
+        return JsonResponse({
+            'status': 'success',
+            'acknowledged_count': updated,
+            'stop': stop_name
+        })
+        
+    except Exception as e:
+        logger.exception(f'Error acknowledging stop: {e}')
+        return JsonResponse({'status': 'error', 'error': str(e)})
 @csrf_exempt
 def compute_eta(request):
     """Compute ETA in minutes from the bus's current location to a pickup location.

@@ -195,6 +195,20 @@ class PickupRequest(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     created_at = models.DateTimeField(auto_now_add=True)
     seen_by_driver = models.BooleanField(default=False)
+    
+    # ⭐ NEW FIELD: Mark when driver acknowledges stop
+    acknowledged = models.BooleanField(default=False)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    
+    # ⭐ NEW FIELD: Stop priority/rank
+    stop_rank = models.IntegerField(null=True, blank=True)
+    
+    class Meta:
+        ordering = ['-created_at']  # Latest first
+        indexes = [
+            models.Index(fields=['bus', 'stop', 'status']),
+            models.Index(fields=['bus', 'acknowledged']),
+        ]
 
     def __str__(self):
         return f"PickupRequest({self.user.username} -> {self.bus.number_plate} @ {self.stop})"

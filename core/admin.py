@@ -5,10 +5,16 @@ from .models import Driver, BusRoute, Bus, EmailOTP, Seat, VehicleDocument, Stop
 # Inline for RouteStop in BusRoute
 class RouteStopInline(admin.TabularInline):
 	model = RouteStop
-	extra = 1
+	extra = 0
 	autocomplete_fields = ['stop']
 	ordering = ('order',)
+	can_delete = True
 
+def get_formset(self, request, obj=None, **kwargs):
+		formset = super().get_formset(request, obj, **kwargs)
+		if obj:
+			formset.validate_unique = False
+		return formset
 
 
 # Inline for Seat

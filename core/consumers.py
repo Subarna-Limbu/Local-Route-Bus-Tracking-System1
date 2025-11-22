@@ -692,26 +692,50 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
     async def pickup_notification(self, event):
         """Send pickup notification to driver"""
-        pickup_id = event.get("pickup_id")
-        await self.send(
-            text_data=json.dumps(
-                {
-                    "type": "pickup_notification",
-                    "pickup_id": pickup_id,
-                    "user_id": event.get("user_id"),
-                    "bus_id": event.get("bus_id"),
-                    "stop": event.get("stop"),
-                    "message": event.get("message"),
-                }
-            )
-        )
-
-        # Mark as seen
+        pickup_id = event.get('pickup_id')
+    
+    # ⭐ IMPROVED: More detailed logging
+        logger.info(f'📨 pickup_notification received: pickup_id={pickup_id}')
+        logger.info(f'📦 Event data: {event}')
+    
+        # ⭐ CRITICAL FIX: Include user_username in payload
+        payload = {
+            "type": "pickup_notification",
+            "pickup_id": pickup_id,
+            "user_id": event.get("user_id"),
+            "user_username": event.get("user_username"),  # ⭐ Added username
+            "bus_id": event.get("bus_id"),
+            "stop": event.get("stop"),
+            "message": event.get("message"),
+        }
+    
         try:
-            if pickup_id:
-                await database_sync_to_async(self._mark_pickup_seen)(pickup_id)
-        except Exception:
-            pass
+            await self.send(text_data=json.dumps(payload))
+            logger.info(f'✅ Pickup notification sent to WebSocket: {payload}')
+        except Exception as e:
+            logger.error(f'❌ Failed to send pickup notification:{e}')
+        #                  async def pickup_notification(self, event):
+        # """Send pickup notification to driver"""
+        # pickup_id = event.get("pickup_id")
+        # await self.send(
+        #     text_data=json.dumps(
+        #         {
+        #             "type": "pickup_notification",
+        #             "pickup_id": pickup_id,
+        #             "user_id": event.get("user_id"),
+        #             "bus_id": event.get("bus_id"),
+        #             "stop": event.get("stop"),
+        #             "message": event.get("message"),
+        #         }
+        #     )
+        # )
+
+        # # Mark as seen
+        # try:
+        #     if pickup_id:
+        #         await database_sync_to_async(self._mark_pickup_seen)(pickup_id)
+        # except Exception:
+        #     pass
 
     @database_sync_to_async
     def _create_message(self, sender_id, recipient_id, bus_id, content):
